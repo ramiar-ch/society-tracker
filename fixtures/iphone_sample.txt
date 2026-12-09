@@ -1,0 +1,12 @@
+[07/12/2026, 14:00:01] Example AI Society: ‎Messages and calls are end-to-end encrypted. Only people in this chat can read, listen to, or share them.
+[07/12/2026, 14:00:05] Example AI Society: ‎Student G created this group
+[07/12/2026, 14:02:10] ‎Student H joined using this group's invite link
+[07/12/2026, 14:10:45] Student G: Welcome everyone!
+[08/12/2026, 11:20:33] Student H: Example Labs AI Hackathon 2027
+24-hour hackathon for UK and European students, prizes for the top 3 teams.
+Register by 10 January: https://example.dev/hackathon?fbclid=abc123
+[08/12/2026, 11:21:02] Student I: ‎image omitted
+[08/12/2026, 13:45:19] Student I: lol nice
+[09/12/2026, 09:30:00] Student G: Example Foundation Fellowship applications are now open to all undergraduates, deadline 31/01/2027. Details: https://example.org/fellowship
+[09/12/2026, 19:15:27] Student H: Has anyone done the problem set yet?
+[09/12/2026, 20:05:12] Student I: Example Bank Spring Insight Week is open! Apply by 15 Jan https://example.com/apply?utm_campaign=socs

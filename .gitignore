@@ -1,0 +1,7 @@
+.env
+chats/
+state.json
+log.csv
+.venv/
+__pycache__/
+.pytest_cache/
