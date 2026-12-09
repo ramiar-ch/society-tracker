@@ -125,6 +125,23 @@ def test_persistent_server_error_is_raised(make_opp):
     assert client.pages.create.call_count == 3
 
 
+def test_notion_warnings_are_printed_once(monkeypatch, capsys):
+    import logging
+
+    monkeypatch.setattr(notion_sync, "_client", None)
+    notion_logger = logging.getLogger("notion_client")
+    monkeypatch.setattr(notion_logger, "handlers", [])
+    root = logging.getLogger()
+    handler = logging.StreamHandler()
+    root.addHandler(handler)
+    try:
+        notion_sync.get_client().logger.warning("request fail: test")
+    finally:
+        root.removeHandler(handler)
+        monkeypatch.setattr(notion_sync, "_client", None)
+    assert capsys.readouterr().err.count("request fail: test") == 1
+
+
 @pytest.mark.parametrize(("status", "code"), [(401, "unauthorized"), (403, "restricted_resource"), (404, "object_not_found")])
 def test_access_errors_stop_with_a_clear_message(status, code):
     client = MagicMock()

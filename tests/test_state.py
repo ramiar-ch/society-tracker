@@ -133,7 +133,19 @@ def test_failed_extraction_batch_holds_back_its_groups(pipeline, monkeypatch):
     assert load_state(pipeline.tmp / "state.json") == {"iphone_sample": datetime(2026, 12, 9, 20, 5, 12)}
 
 
-def test_missing_environment_variable_exits_with_1(pipeline, monkeypatch, capsys):
+def test_missing_environment_variable_exits_with_1_and_is_logged(pipeline, monkeypatch, capsys):
     monkeypatch.delenv("NOTION_TOKEN")
     assert pipeline("--dry-run") == 1
     assert "NOTION_TOKEN" in capsys.readouterr().err
+    (row,) = csv.DictReader((pipeline.tmp / "log.csv").open())
+    assert row["mode"] == "dry-run" and row["errors"] == "1" and row["messages_read"] == "0"
+
+
+def test_notion_access_error_is_logged(pipeline, monkeypatch):
+    def denied():
+        raise notion_sync.NotionAccessError("Notion returned 404.")
+
+    monkeypatch.setattr(notion_sync, "load_existing_keys", denied)
+    assert pipeline("--dry-run") == 1
+    (row,) = csv.DictReader((pipeline.tmp / "log.csv").open())
+    assert row["errors"] == "1" and row["messages_read"] == "15" and row["candidates"] == "7"

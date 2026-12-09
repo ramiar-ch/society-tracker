@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 
 from notion_client import Client
@@ -22,7 +23,8 @@ _client: Client | None = None
 def get_client() -> Client:
     global _client
     if _client is None:
-        _client = Client(auth=config.require_env("NOTION_TOKEN"))
+        # Passing a logger stops notion-client adding its own console handler (which doubled every warning).
+        _client = Client(auth=config.require_env("NOTION_TOKEN"), logger=logging.getLogger("notion_client"))
     return _client
 
 

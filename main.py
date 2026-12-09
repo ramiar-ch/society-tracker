@@ -66,18 +66,21 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
         runlog.append_run(log_path, counts)
         return code
 
+    def config_error(exc: Exception) -> int:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        counts["errors"] += 1
+        return finish(EXIT_CONFIG)
+
     try:
         config.check_env()
     except config.ConfigError as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
-        return EXIT_CONFIG
+        return config_error(exc)
 
     # Parse
     try:
         msgs, unparseable = read_exports(args.chats)
     except FileNotFoundError as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
-        return EXIT_CONFIG
+        return config_error(exc)
     if args.group:
         msgs = [m for m in msgs if m.group == args.group]
     counts["groups"] = len({m.group for m in msgs})
@@ -100,8 +103,7 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
     try:
         extraction = extract_batches(candidates)
     except config.ConfigError as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
-        return EXIT_CONFIG
+        return config_error(exc)
     counts["extracted"] = len(extraction.opportunities)
     counts["errors"] += extraction.failed_batches
 
@@ -113,8 +115,7 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
     try:
         existing = notion_sync.load_existing_keys()
     except notion_sync.NotionAccessError as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
-        return EXIT_CONFIG
+        return config_error(exc)
     except Exception as exc:
         print(f"Could not read the Notion tracker ({type(exc).__name__}). Nothing was written.", file=sys.stderr)
         counts["errors"] += 1
@@ -142,9 +143,7 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
             try:
                 url = notion_sync.add_opportunity(opp)
             except notion_sync.NotionAccessError as exc:
-                print(f"Configuration error: {exc}", file=sys.stderr)
-                counts["errors"] += 1
-                return finish(EXIT_CONFIG)
+                return config_error(exc)
             except Exception as exc:
                 write_failed = True
                 counts["errors"] += 1
