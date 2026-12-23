@@ -3,16 +3,18 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
+
+from beeper_desktop_api import APIError, AuthenticationError, PermissionDeniedError
 
 from society_tracker import config, notion_sync, runlog
 from society_tracker.dedupe import dedupe
 from society_tracker.extract import extract_batches
 from society_tracker.models import Opportunity
 from society_tracker.prefilter import prefilter
-from society_tracker.readers.export_reader import read_exports
-from society_tracker.state import advance, filter_new, load_state, save_state
+from society_tracker.readers import ExportReader, MessageReader, beeper_reader
+from society_tracker.state import load_tracker, save_tracker
 from society_tracker.validate import validate
 
 EXIT_OK, EXIT_CONFIG, EXIT_PARTIAL = 0, 1, 2
@@ -48,13 +50,22 @@ _HEADERS = ["Title", "Organisation", "Type", "Deadline", "Link", "Group"]
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Add opportunities from WhatsApp chat exports to the Notion tracker.")
-    parser.add_argument("chats", type=Path, help="folder of WhatsApp export .txt files (one per group)")
+    parser = argparse.ArgumentParser(description="Add WhatsApp opportunities to the Notion tracker.")
+    parser.add_argument("--source", choices=("export", "beeper"), default="export")
+    parser.add_argument("chats", nargs="?", type=Path, help="folder of WhatsApp export .txt files")
+    listing = parser.add_mutually_exclusive_group()
+    listing.add_argument("--list-accounts", action="store_true", help="show WhatsApp account IDs and status")
+    listing.add_argument("--list-groups", action="store_true", help="show group IDs and titles on the selected account")
     parser.add_argument("--dry-run", action="store_true", help="show what would be added; write nothing to Notion or state.json")
     parser.add_argument("--since", type=date.fromisoformat, metavar="YYYY-MM-DD", help="process messages from this date, ignoring state.json")
-    parser.add_argument("--group", metavar="NAME", help="only process this group (export file name without .txt)")
+    parser.add_argument("--group", metavar="NAME", help="only process this group (name or allowed Beeper ID)")
     parser.add_argument("--verbose", action="store_true", help="show more detail")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.source == "export" and (not args.chats or args.list_groups or args.list_accounts):
+        parser.error("export requires a chats folder; listings require --source beeper")
+    if args.source == "beeper" and (args.chats or args.since):
+        parser.error("the chats folder and --since are export-only")
+    return args
 
 
 def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path: Path = config.LOG_PATH) -> int:
@@ -63,7 +74,8 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
     counts.update(run_at=datetime.now().isoformat(timespec="seconds"), mode=mode)
 
     def finish(code: int) -> int:
-        runlog.append_run(log_path, counts)
+        if not listing:
+            runlog.append_run(log_path, counts)
         return code
 
     def config_error(exc: Exception) -> int:
@@ -71,34 +83,73 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
         counts["errors"] += 1
         return finish(EXIT_CONFIG)
 
-    try:
-        config.check_env()
-    except config.ConfigError as exc:
-        return config_error(exc)
+    def partial(message: str) -> int:
+        print(message, file=sys.stderr)
+        counts["errors"] += 1
+        return finish(EXIT_PARTIAL)
 
-    # Parse
+    listing = args.list_accounts or args.list_groups
+    reader: MessageReader
     try:
-        msgs, unparseable = read_exports(args.chats)
-    except FileNotFoundError as exc:
+        if not listing:
+            config.check_env()
+            try:
+                state = load_tracker(state_path)
+            except (OSError, ValueError, TypeError):
+                return partial("Cannot read state.json. Check or restore the file before retrying.")
+        if args.source == "beeper":
+            with beeper_reader.local_client() as client:
+                if args.list_accounts:
+                    for account, status in beeper_reader.accounts(client).items():
+                        print(account, status)
+                    return EXIT_OK
+                account, groups = config.beeper_settings(listing=listing)
+                reader = beeper_reader.BeeperReader(client, account, groups, args.group)
+                if args.list_groups:
+                    for cid, title in reader.groups().items():
+                        print(cid, title)
+                    return EXIT_OK
+                result = reader.read_new(state)
+        else:
+            reader = ExportReader(args.chats, args.group, args.since)
+            result = reader.read_new(state)
+    except (config.ConfigError, FileNotFoundError) as exc:
         return config_error(exc)
-    if args.group:
-        msgs = [m for m in msgs if m.group == args.group]
-    counts["groups"] = len({m.group for m in msgs})
-    counts["messages_read"] = len(msgs)
+    except (AuthenticationError, PermissionDeniedError):
+        return config_error(config.ConfigError("Check BEEPER_TOKEN and Beeper Desktop API access."))
+    except beeper_reader.BeeperError as exc:
+        return partial(str(exc))
+    except (APIError, ValueError, TypeError, AttributeError):
+        if args.source != "beeper":
+            raise
+        return partial("Beeper read failed. Check Desktop, sync and saved cursors. State unchanged.")
 
-    # Incremental filter
-    state = load_state(state_path)
-    if args.since:
-        cutoff = datetime.combine(args.since, datetime.min.time()) - timedelta(microseconds=1)
-        new_msgs = filter_new(msgs, {m.group: cutoff for m in msgs})
-    else:
-        new_msgs = filter_new(msgs, state)
+    new_msgs, unparseable = result.messages, result.unparseable
+    counts["groups"] = result.groups
+    counts["messages_read"] = result.messages_read
     counts["new_messages"] = len(new_msgs)
 
     # Prefilter -> extract -> validate
     candidates = prefilter(new_msgs)
     counts["candidates"] = len(candidates)
-    print(f"[{mode}] {counts['groups']} group(s), {len(msgs)} messages read, {len(new_msgs)} new, {len(candidates)} candidates")
+    print(f"[{mode}] {result.groups} group(s), {result.messages_read} messages read, {len(new_msgs)} new, {len(candidates)} candidates")
+    if result.initializing:
+        print(f"{result.initializing} new group(s): tracking starts at the first successful non-dry run; history excluded.")
+
+    def commit_progress(failed_groups: set[str]) -> bool:
+        proposed = reader.next_state(failed_groups)
+        if proposed != state:
+            try:
+                save_tracker(state_path, proposed)
+            except OSError:
+                return False
+        return True
+
+    if args.source == "beeper" and not candidates:
+        if not args.dry_run and not commit_progress(set()):
+            return partial("Cannot save state.json; check permissions and retry.")
+        print("No candidates; skipped OpenAI and Notion.")
+        return finish(EXIT_OK)
 
     try:
         extraction = extract_batches(candidates)
@@ -147,7 +198,7 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
             except Exception as exc:
                 write_failed = True
                 counts["errors"] += 1
-                log.error("Could not add '%s' to Notion (%s)", opp.title, type(exc).__name__)
+                log.error("Could not add row to Notion (%s)", type(exc).__name__)
                 continue
             counts["added"] += 1
             if args.verbose:
@@ -155,8 +206,8 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
         # State only moves after a fully successful write; failed batches hold their groups back.
         if write_failed:
             print("Some rows could not be written; state.json was not updated (the next run retries, dedupe prevents doubles).")
-        else:
-            save_state(state_path, advance(state, new_msgs, skip_groups=extraction.failed_groups))
+        elif not commit_progress(extraction.failed_groups):
+            return partial("Cannot save state.json; check permissions and retry.")
 
     if unparseable:
         print(f"Skipped {unparseable} unparseable line(s) in the exports.")
@@ -173,7 +224,7 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(levelname)s: %(message)s")
-    if not args.verbose:
+    if not args.verbose or args.source == "beeper":
         logging.getLogger("httpx").setLevel(logging.WARNING)
     return run(args)
 

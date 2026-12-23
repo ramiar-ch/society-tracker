@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import yaml
 from dotenv import load_dotenv
 
 # Environment variables win; .env (if present) only fills in what is missing.
@@ -102,3 +103,18 @@ def require_env(name: str) -> str:
 def check_env() -> None:
     for name in REQUIRED_ENV:
         require_env(name)
+
+
+def beeper_settings(*, listing: bool = False) -> tuple[str, list[str]]:
+    try:
+        data = yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        raise ConfigError("Cannot read config.yaml; see config.example.yaml.") from None
+    if not isinstance(data, dict) or not isinstance(data.get("account_id"), str) or not data["account_id"].strip():
+        raise ConfigError("Set the dedicated WhatsApp account_id in config.yaml.")
+    groups = data.get("groups")
+    if listing:
+        return data["account_id"], []
+    if not isinstance(groups, list) or not groups or not all(isinstance(g, str) and g.strip() for g in groups):
+        raise ConfigError("Set groups in config.yaml to a nonempty list of group IDs or exact names.")
+    return data["account_id"], groups

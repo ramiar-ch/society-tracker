@@ -1,4 +1,6 @@
 .env
+config.yaml
+state.json.tmp
 chats/
 state.json
 log.csv

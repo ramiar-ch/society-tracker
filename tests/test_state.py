@@ -106,6 +106,23 @@ def test_write_run_saves_state_and_second_run_processes_nothing(pipeline):
     assert [r["added"] for r in rows] == ["1", "0"]
 
 
+def test_explicit_export_preserves_beeper_state(pipeline, monkeypatch):
+    monkeypatch.delenv("BEEPER_TOKEN", raising=False)
+    path = pipeline.tmp / "state.json"
+    beeper = {"second": {"chat": {"cursor": "old"}}}
+    path.write_text(json.dumps({"groups": {}, "beeper": beeper}))
+    assert pipeline("--source", "export") == 0
+    assert json.loads(path.read_text())["beeper"] == beeper
+    assert pipeline() == 0 and not pipeline.batches[-1]
+
+
+@pytest.mark.parametrize("flags", [[], ["--source", "beeper", "chats/"],
+                                    ["--source", "beeper", "--since", "2026-01-01"]])
+def test_invalid_source_options(flags):
+    with pytest.raises(SystemExit):
+        main.parse_args(flags)
+
+
 def test_since_overrides_state_and_group_filters(pipeline):
     assert pipeline() == 0
     assert pipeline("--dry-run", "--since", "2026-12-09", "--group", "iphone_sample") == 0

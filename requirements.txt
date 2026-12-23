@@ -1,6 +1,9 @@
 openai==3.62.2
 notion-client==3.1.0
 python-dotenv==1.2.4
+beeper-desktop-api==6.0.0
+httpx==0.29.0
+PyYAML==6.0.5
 
 # dev
 pytest==9.2.0

@@ -1,10 +1,10 @@
-# WhatsApp opportunity tracker (Stage 1)
+# WhatsApp opportunity tracker
 
-Reads WhatsApp "Export chat" files from society group chats, finds opportunities
+Reads WhatsApp exports or selected groups via Beeper Desktop, finds opportunities
 (spring weeks, insight days, internships, hackathons, competitions, fellowships,
 events) and adds them to the Notion **Opportunities** tracker, de-duplicated.
 
-Pipeline: parse exports → keep messages newer than the last run (`state.json`) →
+Pipeline: read new messages since the last successful run (`state.json`) →
 cheap keyword/link/date prefilter → LLM extraction (`gpt-4o-mini`, JSON mode) →
 validation → de-duplication against Notion and within the run → write rows to
 Notion → append a row of counts to `log.csv`.
@@ -23,7 +23,8 @@ pip install -r requirements.txt
 
 ### Credentials
 
-Three environment variables are required:
+Three environment variables are required for processing. Beeper also needs
+`BEEPER_TOKEN`; discovery commands only require the Beeper token.
 
 | Variable | What it is |
 | --- | --- |
@@ -70,7 +71,17 @@ last successful run are processed.
 `chats/` is gitignored. The exports are only read, never copied, and sender
 names are never sent to the LLM, Notion or the log.
 
-## Running
+## Stage 1: manual trial
+
+For one week, export one representative group daily under a stable file name.
+Compare the dry-run table (including duplicates) with a hand tally of distinct
+real opportunities. Aim for at least 80% caught, near-zero junk, no duplicates
+or US/Canada-only additions and under two minutes of daily effort excluding
+exports. Extend the sample if there were no real opportunities. Only run in
+write mode after review; check the actual Notion properties and repeat the run
+to confirm zero new messages. Dry runs alone do not advance the cutoff.
+
+## Running exports
 
 Always do a dry run first:
 
@@ -91,19 +102,80 @@ Options:
 | Option | Effect |
 | --- | --- |
 | `--dry-run` | Print proposed rows; no Notion writes, no state change |
-| `--since YYYY-MM-DD` | Process messages from this date, ignoring `state.json` |
+| `--since YYYY-MM-DD` | Exports only: process from this date, ignoring the export cutoff |
 | `--group "Name"` | Only process one group |
 | `--verbose` | More detail, including the Notion URL of each added row |
 
 Exit codes: `0` success, `1` configuration error, `2` partial failure.
 
-### State
+`python main.py --source export chats/` is equivalent to `python main.py chats/`.
 
-`state.json` holds the last processed timestamp per group. It only moves forward
+## Stage 2: Beeper Desktop (manual, new messages only)
+
+Use the dedicated second WhatsApp account, not your personal account.
+Keep Beeper Desktop (v4.2.785+ for bridge metadata) open on this Mac, wait
+for sync, and confirm one society's recent posts are visible. In Settings >
+Integrations enable the local Desktop API, leave remote access off and create
+a token under Approved connections. Set `BEEPER_TOKEN` in `.env`. Keep it
+private: the tracker only reads, but a token can permit other operations.
+
+From the project root with the virtualenv active and dependencies updated:
+
+1. Run `python main.py --source beeper --list-accounts` to see WhatsApp IDs
+   and connection status. Verify the dedicated ID before continuing.
+2. Copy `config.example.yaml` to the ignored `config.yaml` and set `account_id`.
+3. Run `python main.py --source beeper --list-groups`. Only group IDs and
+   titles from that account are printed. Neither listing calls OpenAI or Notion.
+4. Replace `groups` with a nonempty YAML list of quoted IDs. Start with one
+   group. Exact unique titles also work, but IDs survive renames. Missing or
+   ambiguous matches stop the run. `--group` only narrows this list.
+5. Run `python main.py --source beeper --dry-run`. A new group shows an
+   initialization notice, **not** old opportunities. No checkpoint is saved.
+6. When ready, run `python main.py --source beeper` for that new group.
+   Its first successful run records the current position only. Posts before
+   this point, including those since the preview, are excluded. Review any gap
+   with a final export. Already active groups can write rows on the same run;
+   use `--group "ID"` to activate a new group alone.
+7. After new posts arrive repeat the dry run. With candidates it sends text
+   to OpenAI, reads Notion and logs counts. Review before running without
+   `--dry-run`, then check a repeat run shows nothing new. No scheduler is installed.
+
+### Beeper API and recovery
+
+The [official Python SDK](https://developers.beeper.com/desktop-api-reference/python/)
+uses `http://localhost:23373` with [bearer authentication](https://developers.beeper.com/desktop-api/auth/).
+We pass `BEEPER_TOKEN` explicitly rather than using the SDK's default variable.
+The reader only issues these requests:
+
+- [GET /v1/accounts](https://developers.beeper.com/desktop-api-reference/resources/accounts/methods/list/):
+  require a connected WhatsApp account.
+- [GET /v1/chats](https://developers.beeper.com/desktop-api-reference/resources/chats/methods/list/):
+  filter by `accountIDs`, page with `oldestCursor` and `direction=before`,
+  verify account and group type locally and discard previews and participants.
+- [GET /v1/chats/{chatID}/messages](https://developers.beeper.com/desktop-api-reference/resources/messages/methods/list/):
+  use opaque `newestCursor` with `direction=after` until `hasMore` is false.
+  Deduplicate page overlap by `id`, convert `timestamp` to local time and read
+  visible `text` including captions. Ignore `senderID`, `senderName`, and
+  `attachments`; skip hidden/deleted messages, reactions and notices by flags
+  and `type`. No downloads, replies or read-receipt actions.
+
+If Desktop is unavailable, sync is incomplete or a cursor fails, check that
+the account is linked, connected and synced before retrying. WhatsApp may
+unlink companion devices after prolonged phone inactivity. Unofficial clients
+carry account risk; keep usage low-frequency. Only locally synced history is
+available. Verify cursor continuity after restarting Desktop before expanding
+the allow-list. If state is damaged, restore a known-good backup rather than
+resetting checkpoints. Use an export to reconcile any uncertain interval.
+
+## State
+
+`state.json` holds export timestamps under `groups` and Beeper cursors by
+account and chat ID under `beeper` (activation time until the first message
+for an empty group). Do not run two instances at once. Progress only moves forward
 after a successful real run. If an extraction batch fails, the groups in that
 batch are held back; if a Notion write fails, state is not updated at all. In
-both cases the next run retries, and de-duplication prevents double rows. To
-reprocess everything, delete `state.json` or use `--since`.
+both cases the next run retries, and de-duplication prevents double rows.
+Use `--since` for export backfills. Deleting state loses Beeper progress.
 
 ### Reading `log.csv`
 
@@ -114,7 +186,7 @@ One row per run, counts only (no message text):
 | `run_at` | Timestamp of the run |
 | `mode` | `dry-run` or `write` |
 | `groups` | Number of groups read |
-| `messages_read` | Messages parsed from exports |
+| `messages_read` | Parsed exports or distinct Beeper events scanned after activation |
 | `new_messages` | Messages after the incremental filter |
 | `candidates` | Messages after the prefilter (sent to the LLM) |
 | `extracted` | Opportunities returned by the LLM |
