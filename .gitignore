@@ -4,6 +4,10 @@ state.json.tmp
 chats/
 state.json
 log.csv
+alerts.json
+alerts.json.tmp
+scheduled.log*
+scheduled.lock
 .venv/
 __pycache__/
 .pytest_cache/

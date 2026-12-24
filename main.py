@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
@@ -19,6 +20,14 @@ from society_tracker.validate import validate
 
 EXIT_OK, EXIT_CONFIG, EXIT_PARTIAL = 0, 1, 2
 log = logging.getLogger("society_tracker")
+
+
+@dataclass
+class RunReport:
+    """What a run found, for callers that send alerts."""
+
+    opportunities: list[Opportunity] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
 
 def _table(rows: list[list[str]], headers: list[str], max_width: int = 44) -> str:
@@ -68,7 +77,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path: Path = config.LOG_PATH) -> int:
+def run(
+    args: argparse.Namespace,
+    state_path: Path = config.STATE_PATH,
+    log_path: Path = config.LOG_PATH,
+    report: RunReport | None = None,
+) -> int:
+    report = report or RunReport()
     mode = "dry-run" if args.dry_run else "write"
     counts = dict.fromkeys(runlog.COLUMNS, 0)
     counts.update(run_at=datetime.now().isoformat(timespec="seconds"), mode=mode)
@@ -80,11 +95,13 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
 
     def config_error(exc: Exception) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
+        report.errors.append(str(exc))
         counts["errors"] += 1
         return finish(EXIT_CONFIG)
 
     def partial(message: str) -> int:
         print(message, file=sys.stderr)
+        report.errors.append(message)
         counts["errors"] += 1
         return finish(EXIT_PARTIAL)
 
@@ -168,9 +185,7 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
     except notion_sync.NotionAccessError as exc:
         return config_error(exc)
     except Exception as exc:
-        print(f"Could not read the Notion tracker ({type(exc).__name__}). Nothing was written.", file=sys.stderr)
-        counts["errors"] += 1
-        return finish(EXIT_PARTIAL)
+        return partial(f"Could not read the Notion tracker ({type(exc).__name__}). Nothing was written.")
     new_opps, duplicates = dedupe(valid, existing)
     counts["duplicates"] = len(duplicates)
 
@@ -189,7 +204,9 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
 
     # Write
     write_failed = False
-    if not args.dry_run:
+    if args.dry_run:
+        report.opportunities.extend(new_opps)
+    else:
         for opp in new_opps:
             try:
                 url = notion_sync.add_opportunity(opp)
@@ -201,6 +218,7 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
                 log.error("Could not add row to Notion (%s)", type(exc).__name__)
                 continue
             counts["added"] += 1
+            report.opportunities.append(opp)
             if args.verbose:
                 print(f"  added: {opp.title} -> {url}")
         # State only moves after a fully successful write; failed batches hold their groups back.
@@ -223,6 +241,10 @@ def run(args: argparse.Namespace, state_path: Path = config.STATE_PATH, log_path
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    # Windows uses a legacy encoding for redirected output, which cannot print emoji.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(levelname)s: %(message)s")
     if not args.verbose or args.source == "beeper":
         logging.getLogger("httpx").setLevel(logging.WARNING)

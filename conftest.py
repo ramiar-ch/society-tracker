@@ -9,6 +9,8 @@ from society_tracker.models import Msg, Opportunity
 def fake_env(monkeypatch):
     """Tests never use real credentials or the network."""
     monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.delenv("GROK_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("GROK_WEBHOOK_HEADER", raising=False)
     monkeypatch.setenv("NOTION_TOKEN", "test-notion-token")
     monkeypatch.setenv("NOTION_OPPORTUNITIES_DB_ID", "test-data-source-id")
 

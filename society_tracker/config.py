@@ -13,6 +13,11 @@ REQUIRED_ENV = ("OPENAI_API_KEY", "NOTION_TOKEN", "NOTION_OPPORTUNITIES_DB_ID")
 
 STATE_PATH = Path("state.json")
 LOG_PATH = Path("log.csv")
+ALERTS_PATH = Path("alerts.json")
+LOCK_PATH = Path("scheduled.lock")
+SCHEDULE_LOG_PATH = Path("scheduled.log")
+
+ALERT_QUIET_HOURS = (22, 8)  # alerts found from 22:00 wait until 08:00
 
 OPENAI_MODEL = "gpt-4o-mini"
 BATCH_SIZE = 40

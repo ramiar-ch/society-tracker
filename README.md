@@ -138,7 +138,7 @@ From the project root with the virtualenv active and dependencies updated:
    use `--group "ID"` to activate a new group alone.
 7. After new posts arrive repeat the dry run. With candidates it sends text
    to OpenAI, reads Notion and logs counts. Review before running without
-   `--dry-run`, then check a repeat run shows nothing new. No scheduler is installed.
+   `--dry-run`, then check a repeat run shows nothing new.
 
 ### Beeper API and recovery
 
@@ -170,6 +170,33 @@ carry account risk; keep usage low-frequency. Only locally synced history is
 available. Verify cursor continuity after restarting Desktop before expanding
 the allow-list. If state is damaged, restore a known-good backup rather than
 resetting checkpoints. Use an export to reconcile any uncertain interval.
+
+## Stage 3: scheduled runs and Grok Bot alerts (Windows)
+
+`scheduled.py` starts Beeper if it is closed, waits for WhatsApp to connect,
+scans the allowed groups and sends new opportunities or failures to a Grok Bot
+routine. It is a dry run unless `--live` is given.
+
+1. Ask Grok Bot for a routine with a
+   [webhook trigger](https://docs.grok.com/grok-bot/routine-triggers#webhooks) that
+   posts what it receives. Put its URL and header in `.env` as
+   `GROK_WEBHOOK_URL` and `GROK_WEBHOOK_HEADER`, in quotes.
+2. Send a test: `.venv\Scripts\python scheduled.py --test-alert`
+3. Try one run: `.venv\Scripts\python scheduled.py`
+4. Schedule it: `powershell -ExecutionPolicy Bypass -File setup_schedule.ps1`
+
+It runs at 02:00, 05:00, 08:00 and so on, while you are signed in to Windows
+(locked is fine). A missed run starts when the laptop is next available. Add
+`-Live` to write to Notion once the trial is done, or `-Remove` to stop it.
+
+- Alerts contain titles, organisations, deadlines and links only.
+- Alerts found between 22:00 and 08:00 wait until 08:00 (`ALERT_QUIET_HOURS`).
+- Each preview is sent once. A lasting failure is repeated daily, and a failure
+  that clears overnight is not sent. Unsent alerts wait in `alerts.json`.
+- `scheduled.log` has results and errors, never message text.
+- If the laptop is off or signed out, nothing can alert you.
+- If Beeper is installed somewhere unusual, set `BEEPER_APP` in `.env` to the
+  full path of `Beeper.exe`.
 
 ## State
 

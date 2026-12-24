@@ -166,3 +166,16 @@ def test_notion_access_error_is_logged(pipeline, monkeypatch):
     assert pipeline("--dry-run") == 1
     (row,) = csv.DictReader((pipeline.tmp / "log.csv").open())
     assert row["errors"] == "1" and row["messages_read"] == "15" and row["candidates"] == "7"
+
+
+def test_report_lists_previews_added_rows_and_errors(pipeline, monkeypatch):
+    def report(*flags):
+        result = main.RunReport()
+        args = main.parse_args([str(pipeline.tmp / "chats"), *flags])
+        main.run(args, state_path=pipeline.tmp / "state.json", log_path=pipeline.tmp / "log.csv", report=result)
+        return result
+
+    assert len(report("--dry-run").opportunities) == 1
+    assert len(report().opportunities) == 1
+    monkeypatch.delenv("NOTION_TOKEN")
+    assert "NOTION_TOKEN" in report().errors[0]
