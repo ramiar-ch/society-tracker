@@ -153,7 +153,11 @@ The reader only issues these requests:
   filter by `accountIDs`, page with `oldestCursor` and `direction=before`,
   verify account and group type locally and discard previews and participants.
 - [GET /v1/chats/{chatID}/messages](https://developers.beeper.com/desktop-api-reference/resources/messages/methods/list/):
-  use opaque `newestCursor` with `direction=after` until `hasMore` is false.
+  read from the newest message back (`oldestCursor`, `direction=before`) until
+  the saved message, matched by `sortKey`. `direction=after` is avoided because
+  [some versions ignore the cursor](https://github.com/beeper/desktop-api-openapi/issues/4).
+  A group whose history is not loaded can return no messages and no cursor with
+  `hasMore` true; a new group then starts from its activation time instead.
   Deduplicate page overlap by `id`, convert `timestamp` to local time and read
   visible `text` including captions. Ignore `senderID`, `senderName`, and
   `attachments`; skip hidden/deleted messages, reactions and notices by flags

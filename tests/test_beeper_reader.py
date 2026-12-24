@@ -17,13 +17,18 @@ def chat(cid, title, account="second", kind="group"):
 
 
 def msg(mid, **fields):
-    return dict(dict(id=mid, timestamp="2026-12-01T20:00:00Z", accountID="second", chatID="a",
+    return dict(dict(id=mid, sortKey=mid, timestamp="2026-12-01T20:00:00Z", accountID="second", chatID="a",
                      senderName="private sender", type="TEXT",
                      text="Apply for this internship at Example Bank by 10 January."), **fields)
 
 
-def page(*items, newest="start", older=None):
-    return dict(items=list(items), newestCursor=newest, oldestCursor=older, hasMore=bool(older))
+def page(*items, older=None, more=None):
+    """Newest first, like Beeper. An unloaded chat is page(more=True): no items, no cursors, hasMore true."""
+    return dict(items=list(items), newestCursor=items[0].get("sortKey") if items else None,
+                oldestCursor=older, hasMore=bool(older) if more is None else more)
+
+
+START = {"cursor": "start", "at": "2026-12-01T20:00:00+00:00"}
 
 
 def checkpoints():
@@ -59,7 +64,7 @@ def run(tmp_path, monkeypatch):
         return main.run(main.parse_args(["--source", "beeper", *args]))
 
     run.requests, run.batches, run.writes = [], [], []
-    run.pages = [page(msg("history"))]
+    run.pages = [page(msg("start"))]
     run.chats = {None: page(chat("a", "Society"))}
     monkeypatch.setattr(beeper_reader, "local_client", client)
     monkeypatch.setattr(main, "extract_batches", lambda batch: run.batches.append(batch) or ExtractResult())
@@ -84,40 +89,73 @@ def test_discovery_and_activation(run, monkeypatch, capsys):
     assert not Path("state.json").exists()
     assert "history excluded" in capsys.readouterr().out
     assert run() == 0
-    assert checkpoints() == {"a": {"cursor": "start"}}
+    assert checkpoints() == {"a": START}
     assert not run.batches and not run.writes
     assert {r.url.path for r in run.requests} == {"/v1/accounts", "/v1/chats", "/v1/chats/a/messages"}
 
 
-def test_forward_pages_and_rename(run, capsys):
+def test_reads_back_to_checkpoint_and_rename(run, capsys):
     assert run() == 0
     run.chats[None] = page(chat("a", "Renamed"))
-    pages = [page(msg("1"), msg("2", isDeleted=True), msg("3", type="REACTION"),
-                  newest="next", older="previous"),
-             page(msg("1"), msg("4"), msg("5", isHidden=True), msg("6", type="NOTICE"), newest="end")]
-    run.pages = pages * 2 + [page()]
+    pages = [page(msg("6", type="NOTICE"), msg("5", isHidden=True), msg("4"), older="4"),
+             page(msg("4"), msg("3", type="REACTION"), msg("2", isDeleted=True),
+                  msg("1", timestamp="2026-11-01T20:00:00Z"), msg("start"), msg("history"), older="history")]
+    run.pages = pages * 2 + [page(msg("6"), msg("start"), older="start")]
     assert run("--dry-run") == 0
-    assert checkpoints()["a"]["cursor"] == "start"
+    assert checkpoints()["a"] == START
     assert run() == 0
-    assert [r.url.params["cursor"] for r in run.requests[-2:]] == ["start", "next"]
-    assert all(r.url.params["direction"] == "after" for r in run.requests[-2:])
-    assert checkpoints()["a"]["cursor"] == "end"
+    first, second = run.requests[-2:]
+    assert "cursor" not in first.url.params
+    assert (second.url.params["cursor"], second.url.params["direction"]) == ("4", "before")
+    assert checkpoints()["a"]["cursor"] == "6"
     assert run() == 0
     assert [len(batch) for batch in run.batches] == [2, 2]
+    assert not run.pages
     assert all(m.group == "Renamed" and m.sender == "" for m in run.batches[0])
     assert "private" not in capsys.readouterr().out + Path("log.csv").read_text() + Path("state.json").read_text()
 
 
-def test_empty_activation_reads_back_to_cutoff(run):
-    run.pages = [page(newest=None)]
-    assert run() == 0
+@pytest.mark.parametrize("empty", [page(), page(more=True)])
+def test_empty_activation_reads_back_to_cutoff(run, empty):
+    run.pages = [empty] * 2
+    assert run("--dry-run") == run() == 0
     assert "activated" in checkpoints()["a"]
     future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
-    run.pages = [page(msg("new", timestamp=future), newest="head", older="older"),
-                 page(msg("before", timestamp="2000-01-01T00:00:00Z"), newest="past")]
+    run.pages = [page(msg("new", timestamp=future), older="new"),
+                 page(msg("before", timestamp="2000-01-01T00:00:00Z"), older="before")]
     assert run() == 0
+    assert not run.pages
     assert len(run.batches[0]) == 1
-    assert checkpoints()["a"] == {"cursor": "head"}
+    assert checkpoints()["a"]["cursor"] == "new"
+
+
+def test_activation_ignores_missing_older_cursor(run):
+    run.pages = [page(msg("start"), more=True)]
+    assert run() == 0
+    assert checkpoints()["a"] == START
+
+
+def test_empty_last_chat_page_ends_listing(run, capsys):
+    run.chats = {None: page(chat("a", "Society"), older="p2"), "p2": page(more=True)}
+    assert run("--list-groups") == 0
+    assert capsys.readouterr().out == "a Society\n"
+
+
+def test_vanished_checkpoint_falls_back_to_its_time(run):
+    assert run() == 0
+    run.pages = [page(msg("2", timestamp="2026-12-02T09:00:00Z"), msg("old", timestamp="2026-12-01T19:00:00Z"), older="old"),
+                 page(msg("older", timestamp="2026-11-20T09:00:00Z"), older="older")]
+    assert run() == 0
+    assert not run.pages
+    assert len(run.batches[0]) == 1
+    assert checkpoints()["a"]["cursor"] == "2"
+
+
+def test_checkpoint_saved_without_a_time_still_works(run):
+    Path("state.json").write_text('{"groups": {}, "beeper": {"second": {"a": {"cursor": "start"}}}}')
+    run.pages = [page(msg("1"), msg("start"), older="start")]
+    assert run() == 0
+    assert checkpoints()["a"] == {"cursor": "1", "at": START["at"]}
 
 
 @pytest.mark.parametrize("groups", ["[]", "[Society]", "[missing]", "[direct]", "[private]", "[a, missing]"])
@@ -129,14 +167,17 @@ def test_invalid_selections_fail_before_messages(run, groups):
     assert not any(r.url.path.endswith("messages") for r in run.requests)
 
 
-@pytest.mark.parametrize("failure", ["down", 400, 401, page(msg("x"), newest="start", older="again"),
-                                     page(msg("x"), newest=None), page(msg("x", accountID="main"))])
+@pytest.mark.parametrize("failure", [["down"], [400], [401], [page(msg("x", accountID="main"))],
+                                     [page(msg("x"), older="x"), page(msg("y"), older="x")],
+                                     [page()], [page(more=True)], [page(msg("x"))],
+                                     [page(msg("x"), older="x"), page(more=True)],
+                                     [page(msg("x"), older="x"), "down"]])
 def test_failed_read_preserves_state(run, failure, capsys):
     assert run() == 0
-    run.pages = [failure]
-    assert run() == (1 if failure == 401 else 2)
-    assert not run.batches
-    assert checkpoints()["a"] == {"cursor": "start"}
+    run.pages = list(failure)
+    assert run() == (1 if failure == [401] else 2)
+    assert not run.batches and not run.pages
+    assert checkpoints()["a"] == START
     assert "private" not in capsys.readouterr().err
 
 
@@ -146,11 +187,11 @@ def test_failed_groups_and_retry(run, monkeypatch, make_opp):
     assert run("--group", "c") == 1
     run.pages.append(page(msg("b1", chatID="b")))
     assert run() == 0
-    run.pages = [page(msg("2"), newest="a2"), page(msg("b2", chatID="b"), newest="b2")]
+    run.pages = [page(msg("a2"), msg("start")), page(msg("b2", chatID="b"), msg("b1", chatID="b"))]
     monkeypatch.setattr(main, "extract_batches", lambda _: ExtractResult(failed_groups={"Society"}, failed_batches=1))
     assert run() == 2
-    assert checkpoints() == {"a": {"cursor": "start"}, "b": {"cursor": "b2"}}
-    run.pages = [page(msg("2"), newest="a2")] * 2
+    assert {k: v["cursor"] for k, v in checkpoints().items()} == {"a": "start", "b": "b2"}
+    run.pages = [page(msg("a2"), msg("start"))] * 2
     monkeypatch.setattr(main, "extract_batches", lambda _: ExtractResult(opportunities=[make_opp()]))
     with monkeypatch.context() as mp:
         mp.setattr(main.notion_sync, "add_opportunity", lambda _: 1 / 0)
@@ -158,21 +199,13 @@ def test_failed_groups_and_retry(run, monkeypatch, make_opp):
         assert checkpoints()["a"]["cursor"] == "start"
     assert run("--group", "a") == 0
     assert len(run.writes) == 1
-    assert checkpoints() == {"a": {"cursor": "a2"}, "b": {"cursor": "b2"}}
+    assert {k: v["cursor"] for k, v in checkpoints().items()} == {"a": "a2", "b": "b2"}
 
 
 def test_malformed_checkpoint_never_reactivates(run):
     Path("state.json").write_text('{"groups": {}, "beeper": {"second": {"a": {}}}}')
     assert run() == 2
     assert checkpoints()["a"] == {}
-
-
-def test_failed_later_page_does_not_commit_or_extract(run):
-    assert run() == 0
-    run.pages = [page(msg("1"), newest="intermediate", older="previous"), "down"]
-    assert run() == 2
-    assert not run.batches
-    assert checkpoints()["a"] == {"cursor": "start"}
 
 
 def test_missing_token_does_not_fall_back_to_sdk_env(monkeypatch):

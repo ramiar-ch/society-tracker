@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 from beeper_desktop_api import BeeperDesktop
@@ -26,21 +26,20 @@ def accounts(client: BeeperDesktop) -> dict[str, str]:
     return {a.account_id: a.status for a in client.accounts.list() if a.bridge.type == "whatsapp"}
 
 
-def _pages(fetch, cursor=None):
-    # SDK auto-pagination follows oldestCursor even for an incremental read.
-    forward = cursor is not None
-    seen = {cursor}
+def _pages(fetch):
+    """Yield pages from newest to oldest."""
+    cursor, seen = None, set()
     while True:
-        page = fetch(cursor, "after" if forward else "before")
+        page = fetch(**({"cursor": cursor, "direction": "before"} if cursor else {}))
         if not isinstance(page.has_more, bool) or not isinstance(page.items, list):
             raise BeeperError("Incomplete Beeper response.")
-        following = page.newest_cursor if forward else page.oldest_cursor
-        if (page.has_more or (forward and page.items)) and (not following or following in seen):
-            raise BeeperError("Beeper pagination stalled; retry after checking sync.")
         yield page
-        if not page.has_more:
+        cursor = page.oldest_cursor
+        # Beeper can report hasMore with no cursor when older history is not loaded.
+        if not page.has_more or not cursor:
             return
-        cursor = following
+        if cursor in seen:
+            raise BeeperError("Beeper pagination stalled; retry after checking sync.")
         seen.add(cursor)
 
 
@@ -60,8 +59,7 @@ class BeeperReader:
         if accounts(self.client).get(self.account) != "connected":
             raise ConfigError("Check account_id and wait for the dedicated WhatsApp account to connect.")
 
-        def fetch(cursor, direction):
-            params = dict(cursor=cursor, direction=direction) if cursor else {}
+        def fetch(**params):
             return self.client.chats.list(account_ids=[self.account], **params)
 
         return {
@@ -94,56 +92,53 @@ class BeeperReader:
         return result
 
     def _read_chat(self, cid: str, title: str, saved: dict[str, str] | None, result: ReadResult) -> dict[str, str]:
-        cursor = cutoff = None
+        cursor = since = None
         if saved is not None:
-            if not isinstance(saved, dict) or len(saved) != 1:
+            if not isinstance(saved, dict):
                 raise BeeperError("Invalid Beeper checkpoint.")
             cursor = saved.get("cursor")
-            if "activated" in saved:
-                cutoff = datetime.fromisoformat(saved["activated"])
-                if cutoff.tzinfo is None:
-                    raise BeeperError("Invalid Beeper activation time.")
-            elif not isinstance(cursor, str) or not cursor:
+            if "activated" not in saved and (not isinstance(cursor, str) or not cursor):
                 raise BeeperError("Invalid Beeper cursor.")
+            if time := saved.get("activated") or saved.get("at"):
+                since = datetime.fromisoformat(time)
+                if since.tzinfo is None:
+                    raise BeeperError("Invalid Beeper checkpoint time.")
 
-        def fetch(token, direction):
-            params = dict(cursor=token, direction=direction) if token else {}
+        def fetch(**params):
             return self.client.messages.list(cid, **params)
 
-        activated = datetime.now(timezone.utc)
-        newest = None
-        seen = set()
-        for page in _pages(fetch, cursor):
+        checkpoint = saved or {"activated": datetime.now(timezone.utc).isoformat()}
+        new, found, passed = {}, False, False
+        for number, page in enumerate(_pages(fetch)):
             if any(m.account_id != self.account or m.chat_id != cid for m in page.items):
                 raise BeeperError("Beeper returned messages outside the requested group.")
-            if page.items:
-                if not isinstance(page.newest_cursor, str) or not page.newest_cursor:
-                    raise BeeperError("Missing Beeper page cursor.")
-                if cursor or newest is None:
-                    newest = page.newest_cursor
-            elif page.has_more:
-                raise BeeperError("Incomplete Beeper message page.")
+            if any(not m.id or not m.sort_key for m in page.items):
+                raise BeeperError("Incomplete Beeper message.")
+            if number == 0 and page.items:
+                checkpoint = {"cursor": page.items[0].sort_key, "at": page.items[0].timestamp.isoformat()}
             if saved is None:
                 result.initializing += 1
-                return {"cursor": newest} if newest else {"activated": activated.isoformat()}
+                return checkpoint
             for m in page.items:
-                if not m.id:
-                    raise BeeperError("Missing Beeper message ID.")
-                if m.id in seen:
-                    continue
-                seen.add(m.id)
-                result.messages_read += 1
-                if m.is_deleted or m.is_hidden or m.type not in (None, "TEXT", "IMAGE", "VIDEO", "FILE"):
-                    continue
-                if not m.text or not m.text.strip() or (cutoff and m.timestamp <= cutoff):
-                    continue
-                ts = m.timestamp.astimezone().replace(tzinfo=None)
-                result.messages.append(Msg(title, ts, "", m.text))
-        if newest:
-            return {"cursor": newest}
-        if saved is None:
-            raise BeeperError("No Beeper activation checkpoint.")
-        return saved
+                if cursor and m.sort_key == cursor:
+                    found = True
+                    break
+                new.setdefault(m.id, m)
+            # Late-synced messages can be out of time order, so look a day past the checkpoint before giving up on it.
+            passed = bool(since and page.items) and all(m.timestamp < since - timedelta(days=1) for m in page.items)
+            if found or passed:
+                break
+        if cursor and not found and not passed:
+            raise BeeperError("Saved position not found in Beeper. Open the group in Beeper, let it sync, then retry.")
+        for m in new.values():
+            if not found and m.timestamp < since:
+                continue
+            result.messages_read += 1
+            if m.is_deleted or m.is_hidden or m.type not in (None, "TEXT", "IMAGE", "VIDEO", "FILE"):
+                continue
+            if m.text and m.text.strip():
+                result.messages.append(Msg(title, m.timestamp.astimezone().replace(tzinfo=None), "", m.text))
+        return checkpoint
 
     def next_state(self, failed_groups: set[str]) -> State:
         updated = self.state.beeper.get(self.account, {}).copy()
